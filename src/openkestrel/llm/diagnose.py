@@ -27,16 +27,15 @@ DEFAULT_LONG_THRESHOLD = 16_384
 DEFAULT_BREAKER_MIN_TAIL = 64
 DEFAULT_BREAKER_WINDOW = 64
 DEFAULT_BREAKER_TOKEN_BUDGET = 262_144
-DEFAULT_BREAKER_SPAN_PROBE = 8
+DEFAULT_BREAKER_SPAN_PROBE = 64
 DEFAULT_BREAKER_TOP_N = 5
-BREAKER_PROBE_BLOCKS = 8
+BREAKER_ANCHOR_TOKENS = 8
 BREAKER_PROBE_SEGMENTS = 4
 BREAKER_INDEX_CAPACITY = 8_192
 BREAKER_MAX_CANDIDATES = 3
 _BREAKER_SNIPPET_LIMIT = 48
 _BREAKER_CONTEXT_TOKENS = 4
-_BREAKER_CONTEXT_WINDOW = 24
-_NUMERIC_MASK_DIGITS = 8
+_BREAKER_CONTEXT_WINDOW = 40
 
 _TOKEN_RE = re.compile(r"[A-Za-z]+|\d+|[^\sA-Za-z\d]|\n+")
 
@@ -121,10 +120,11 @@ def _render_segments(
         return parts, max(1, turns)
 
     prompt = body.get("prompt")
-    if isinstance(prompt, str):
-        return [("prompt", "prompt", 0, None, prompt)], 1
     if isinstance(prompt, list) and prompt and all(isinstance(x, str) for x in prompt):
-        return [("prompt", "prompt", 0, None, prompt[0])], 1
+        prompt = prompt[0]
+    if isinstance(prompt, str):
+        parts.append(("prompt", "prompt", 0, None, prompt))
+        return parts, 1
     return [], 0
 
 
@@ -167,6 +167,16 @@ def _extract_prompt(
         return [], 0, "empty", []
     rendered_text = any(part[4] for part in parts)
 
+    def segment_digest(label: str, text: str) -> bytes:
+        # The detector can safely skip a long tools block only for a permutation
+        # of the same schemas. Keep the original order in the simulated prompt.
+        if label == "tools":
+            schemas = (
+                json.dumps(tool, sort_keys=True, separators=(",", ":")) for tool in body["tools"]
+            )
+            text = ",".join(sorted(schemas))
+        return hashlib.sha256(text.encode("utf-8", "replace")).digest()
+
     if tokenizer is None:
         tokens: list[Any] = []
         segments: list[_Segment] = []
@@ -181,7 +191,7 @@ def _extract_prompt(
                     message_index,
                     start,
                     len(tokens),
-                    hashlib.sha256(text.encode("utf-8", "replace")).digest(),
+                    segment_digest(label, text),
                 )
             )
         if not tokens:
@@ -207,7 +217,7 @@ def _extract_prompt(
                 message_index,
                 start,
                 offset,
-                hashlib.sha256(text.encode("utf-8", "replace")).digest(),
+                segment_digest(label, text),
             )
         )
     if offset != len(tokens):
@@ -318,9 +328,7 @@ class _Candidate(NamedTuple):
 
     index: int
     tokens: Sequence[Any]
-    labels: tuple[str, ...]
-    starts: tuple[int, ...]
-    label_starts: dict[str, int]
+    segments: Sequence[_Segment]
 
 
 def _common_prefix(
@@ -344,18 +352,18 @@ def _common_prefix(
     return k
 
 
-_REDACT_PATTERNS = (
-    (re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"), "<uuid>"),
-    (re.compile(r"\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?Z?)?"), "<timestamp>"),
-    (re.compile(r"0x[0-9a-fA-F]{6,}"), "<hex>"),
-    (re.compile(r"[0-9a-fA-F]{16,}"), "<hex>"),
-    (re.compile(r"\d{8,}"), "<num>"),
-    (re.compile(r"[A-Za-z0-9_\-]{40,}"), "<opaque>"),
-)
 _UUID_SPAN_RE = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
 _DATE_SPAN_RE = re.compile(r"\d{4}-\d{2}-\d{2}|\d{1,2}:\d{2}")
 _DIGIT_SPAN_RE = re.compile(r"\d{2,}")
 _HEX_SPAN_RE = re.compile(r"[0-9a-fA-F]{12,}")
+
+_REDACT_RE = re.compile(
+    rf"(?P<uuid>{_UUID_SPAN_RE.pattern})"
+    r"|(?P<timestamp>\d{4}-\d{2}-\d{2}(?:[T ]?\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)?)"
+    r"|(?P<opaque>[A-Za-z0-9_-]{40,})"
+    r"|(?P<hex>0x[0-9a-fA-F]{6,}|[0-9a-fA-F]{16,})"
+    r"|(?P<num>\d{8,})"
+)
 
 _KIND_NOUNS = {
     "tools_block": "tools block",
@@ -367,42 +375,34 @@ _KIND_NOUNS = {
 }
 
 
-def _redact(tokens: Sequence[Any]) -> str:
-    """Render a short, pattern-masked snippet of a token span (never full prompt text).
-
-    Masks UUIDs, ISO timestamps, hex blobs, long opaque tokens, and numeric runs of
-    `_NUMERIC_MASK_DIGITS`+ digits; everything is truncated to `_BREAKER_SNIPPET_LIMIT`.
-    """
-    if not tokens:
+def _redact(tokens: Sequence[Any], start: int = 0, end: int | None = None) -> str:
+    """Mask reconstructed values, including ones split by the snippet boundaries."""
+    if end is None:
+        end = len(tokens)
+    if start >= end:
         return ""
-    tight = "".join(str(tok) for tok in tokens)
-    if tight.isdigit() and len(tight) >= _NUMERIC_MASK_DIGITS:
-        return "<num>"
-    for pattern, repl in _REDACT_PATTERNS:
-        if pattern.fullmatch(tight):
-            return repl  # the whole span is one UUID / timestamp / opaque token
-    parts: list[str] = []
-    digit_run: list[str] = []
-
-    def _flush_digits() -> None:
-        if not digit_run:
-            return
-        joined = "".join(digit_run)
-        parts.append("<num>" if len(joined) >= _NUMERIC_MASK_DIGITS else " ".join(digit_run))
-        digit_run.clear()
-
-    for tok in tokens:
-        text = str(tok)
-        if text.isdigit():
-            digit_run.append(text)
+    base = max(0, start - _BREAKER_CONTEXT_WINDOW)
+    pieces = [str(tok) for tok in tokens[base : end + _BREAKER_CONTEXT_WINDOW]]
+    # Only four-letter chunks can continue a pseudo-tokenized word. Preserve
+    # known word breaks so ordinary prose doesn't become a long opaque key.
+    for i, piece in enumerate(pieces[:-1]):
+        if piece.isalpha() and len(piece) != 4 and pieces[i + 1].isalpha():
+            pieces[i] += " "
+    text = "".join(pieces)
+    left = sum(map(len, pieces[: start - base]))
+    right = left + sum(map(len, pieces[start - base : end - base]))
+    parts = []
+    for match in _REDACT_RE.finditer(text):
+        if match.end() <= left:
             continue
-        _flush_digits()
-        masked = text
-        for pattern, repl in _REDACT_PATTERNS:
-            masked = pattern.sub(repl, masked)
-        parts.append(masked)
-    _flush_digits()
-    rendered = " ".join(" ".join(parts).split())
+        if match.start() >= right:
+            break
+        parts.append(text[left : match.start()])
+        kind = "num" if match[0].isdigit() else match.lastgroup
+        parts.append(f" <{kind}> ")
+        left = match.end()
+    parts.append(text[left:right])
+    rendered = " ".join("".join(parts).split())
     if len(rendered) > _BREAKER_SNIPPET_LIMIT:
         rendered = rendered[: _BREAKER_SNIPPET_LIMIT - 1] + "…"
     return rendered
@@ -460,8 +460,8 @@ class _PrefixBreakerDetector:
     A request is a near-miss when a later part of its prompt re-converges onto an earlier
     request's prompt tail, but an earlier volatile span (timestamp, id, casing, reordered
     `tools` block) breaks the block chain at the front. Retention is bounded by
-    `window` requests and `token_budget` tokens, and candidate discovery uses an
-    `O(probes)` content index, so total cost stays linear in trace size.
+    `window` requests and `token_budget` tokens, and candidate discovery uses a
+    bounded content index, so total cost stays linear in trace size.
     """
 
     def __init__(
@@ -479,6 +479,7 @@ class _PrefixBreakerDetector:
         self.window = max(1, window)
         self.token_budget = max(0, token_budget)
         self.span_probe = max(0, span_probe)
+        self.anchor_size = min(BREAKER_ANCHOR_TOKENS, self.min_tail_tokens)
         self.top_n = max(0, top_n)
         self._candidates: OrderedDict[int, _Candidate] = OrderedDict()
         self._index: OrderedDict[tuple[Any, ...], int] = OrderedDict()
@@ -521,12 +522,13 @@ class _PrefixBreakerDetector:
         tokens: Sequence[Any],
         segments: Sequence[_Segment],
     ) -> list[tuple[Any, ...]]:
-        """Content keys used to find a near-miss candidate in O(probes) time."""
-        keys: list[tuple[Any, ...]] = []
-        bs = self.block_size
-        n_blocks = len(tokens) // bs
-        for b in range(min(n_blocks, BREAKER_PROBE_BLOCKS)):
-            keys.append(("b", b, hash(tuple(tokens[b * bs : (b + 1) * bs]))))
+        """Index overlapping sequences by content, independent of block alignment."""
+        width = self.anchor_size
+        # Either the first anchor is shared, or the divergence is inside it.
+        # In the latter case the next match can start up to span_probe tokens later.
+        stop = min(len(tokens) - width + 1, self.span_probe + width)
+        hashes = (hash(tuple(tokens[i : i + width])) for i in range(stop))
+        keys: list[tuple[Any, ...]] = [("b", h) for h in dict.fromkeys(hashes)]
         for seg in segments[:BREAKER_PROBE_SEGMENTS]:
             if seg.digest is not None:
                 keys.append(("s", seg.label, seg.digest))
@@ -560,17 +562,7 @@ class _PrefixBreakerDetector:
         segments: Sequence[_Segment],
         keys: Sequence[tuple[Any, ...]],
     ) -> None:
-        label_starts: dict[str, int] = {}
-        for seg in segments:
-            label_starts.setdefault(seg.label, seg.start)
-        candidate = _Candidate(
-            index,
-            tokens,
-            tuple(seg.label for seg in segments),
-            tuple(seg.start for seg in segments),
-            label_starts,
-        )
-        self._candidates[index] = candidate
+        self._candidates[index] = _Candidate(index, tokens, segments)
         self._retained_tokens += len(tokens)
         for key in keys:
             self._index[key] = index
@@ -584,26 +576,40 @@ class _PrefixBreakerDetector:
             _old_id, old = self._candidates.popitem(last=False)
             self._retained_tokens -= len(old.tokens)
 
-    def _resync_pairs(
+    def _resync(
         self,
         p0: int,
         tokens: Sequence[Any],
-        segments: Sequence[_Segment],
-        candidate: _Candidate,
-    ) -> list[tuple[int, int]]:
-        """Candidate `(current, candidate)` offsets where the two prompts may re-converge."""
-        pairs: set[tuple[int, int]] = set()
-        for offset in range(self.span_probe + 1):
-            ra = p0 + offset
-            for other in range(self.span_probe + 1):
-                pairs.add((ra, p0 + other))
-        for seg in segments:
-            if seg.start < p0:
-                continue
-            other = candidate.label_starts.get(seg.label)
-            if other is not None and other >= p0:
-                pairs.add((seg.start, other))
-        return sorted(pairs)
+        other: Sequence[Any],
+        a: _Segment,
+        b: _Segment,
+    ) -> tuple[int, int, int] | None:
+        """Find a verified matching run after a bounded change on either side."""
+        # The changed span must stay in one part, even when the tail spans many.
+        stop_a = min(a.end, p0 + self.span_probe, len(tokens) - self.min_tail_tokens)
+        stop_b = min(b.end, p0 + self.span_probe, len(other) - self.min_tail_tokens)
+        if min(stop_a, stop_b) < p0:
+            return None
+
+        # Match the entire minimum run at default settings, avoiding repeated
+        # short anchors in boilerplate. Include p0 for insertions and deletions.
+        width = min(self.min_tail_tokens, DEFAULT_BREAKER_MIN_TAIL)
+        anchors: dict[tuple[Any, ...], list[int]] = {}
+        for rb in range(p0, stop_b + 1):
+            anchors.setdefault(tuple(other[rb : rb + width]), []).append(rb)
+        for ra in range(p0, stop_a + 1):
+            for rb in anchors.get(tuple(tokens[ra : ra + width]), ()):
+                tail = _common_prefix(tokens, other, ra, rb)
+                if tail >= max(self.min_tail_tokens, ra - p0, rb - p0):
+                    return ra, rb, tail
+
+        # A shared later message alone cannot justify skipping arbitrary content.
+        # Only a verified tools permutation may exceed the local search window.
+        if a.label == b.label == "tools" and a.digest is not None and a.digest == b.digest:
+            tail = _common_prefix(tokens, other, a.end, b.end)
+            if tail >= self.min_tail_tokens:
+                return a.end, b.end, tail
+        return None
 
     def _evaluate(
         self,
@@ -621,31 +627,15 @@ class _PrefixBreakerDetector:
         if p0 >= min_len:
             return None  # clean extension: no reuse is lost
 
-        probe = min(8, self.min_tail_tokens)
-        chosen: tuple[int, int, int] | None = None
-        for ra, rb in self._resync_pairs(p0, tokens, segments, candidate):
-            if min(len(tokens) - ra, len(cand_tokens) - rb) < self.min_tail_tokens:
-                continue
-            if tokens[ra : ra + probe] != cand_tokens[rb : rb + probe]:
-                continue
-            tail = _common_prefix(tokens, cand_tokens, ra, rb)
-            if tail >= self.min_tail_tokens:
-                chosen = (ra, rb, tail)
-                break
+        div_seg = _segment_at(segments, p0, len(tokens))
+        cand_seg = _segment_at(candidate.segments, p0, len(cand_tokens))
+        chosen = self._resync(p0, tokens, cand_tokens, div_seg, cand_seg)
         if chosen is None:
             return None
 
         ra, rb, tail = chosen
         span_cur = ra - p0
         span_cand = rb - p0
-        stabilized = p0 + max(span_cur, span_cand) + tail
-        potential = (min(stabilized, min_len) // self.block_size) * self.block_size
-        recoverable = potential - cached_tokens
-        if recoverable <= 0:
-            return None
-
-        div_seg = _segment_at(segments, p0, len(tokens))
-        cand_seg = _segment_at_labels(candidate, p0)
         before_text = "".join(str(tok) for tok in cand_tokens[p0:rb])
         after_text = "".join(str(tok) for tok in tokens[p0:ra])
         context_text = "".join(
@@ -655,8 +645,21 @@ class _PrefixBreakerDetector:
             ]
         )
         kind = _classify_span(div_seg.label, before_text, after_text, context_text)
-        before_snippet = _redact(cand_tokens[p0:rb])
-        after_snippet = _redact(tokens[p0:ra])
+        # Moving the changed span leaves only the common prefix and tail.
+        # Case normalization also makes the changed tokens themselves identical.
+        shared = p0 + tail
+        if kind == "casing" and span_cur == span_cand and all(
+            str(a).lower() == str(b).lower()
+            for a, b in zip(tokens[p0:ra], cand_tokens[p0:rb])
+        ):
+            shared += span_cur
+        potential = (shared // self.block_size) * self.block_size
+        recoverable = potential - cached_tokens
+        if recoverable <= 0:
+            return None
+
+        before_snippet = _redact(cand_tokens, p0, rb)
+        after_snippet = _redact(tokens, p0, ra)
         return {
             "request_index": index,
             "candidate_request_index": candidate.index,
@@ -664,7 +667,7 @@ class _PrefixBreakerDetector:
             "role": div_seg.role,
             "role_index": div_seg.role_index,
             "message_index": div_seg.message_index,
-            "candidate_segment": cand_seg,
+            "candidate_segment": cand_seg.label,
             "token_offset": p0,
             "token_index": p0 + 1,
             "volatile_span_tokens": span_cur,
@@ -678,7 +681,7 @@ class _PrefixBreakerDetector:
             "change": {
                 "before": before_snippet,
                 "after": after_snippet,
-                "context": _redact(cand_tokens[max(0, p0 - _BREAKER_CONTEXT_TOKENS) : p0]),
+                "context": _redact(cand_tokens, max(0, p0 - _BREAKER_CONTEXT_TOKENS), p0),
             },
             "hint": _breaker_hint(kind, div_seg.label, before_snippet, after_snippet, p0 + 1),
         }
@@ -703,15 +706,6 @@ def _segment_at(segments: Sequence[_Segment], offset: int, token_count: int) -> 
     if segments:
         return segments[-1]
     return _prompt_segment(token_count)
-
-
-def _segment_at_labels(candidate: _Candidate, offset: int) -> str:
-    label = "prompt"
-    for idx, start in enumerate(candidate.starts):
-        if start > offset:
-            break
-        label = candidate.labels[idx]
-    return label
 
 
 def _prefix_breaker_payload(
@@ -739,7 +733,9 @@ def _prefix_breaker_payload(
         "assumption": (
             "Recoverable tokens assume the flagged span is volatile (per-request id, timestamp, "
             "ordering, or normalized text) and can be stabilized or moved after the static prefix. "
-            "A span that is genuinely different content is not recoverable."
+            "Moving a span counts only the shared prefix and matching tail. Case normalization "
+            "also counts tokens that become identical. Estimates use full blocks net of cache hits. "
+            "Genuinely different content is not recoverable."
         ),
         "requests_with_recoverable_breaks": detector.events,
         "share_of_requests": round(detector.events / requests, 4) if requests else 0.0,
@@ -757,7 +753,8 @@ def _prefix_breaker_payload(
             "candidate_window": detector.window,
             "retained_token_budget": detector.token_budget,
             "span_probe_tokens": detector.span_probe,
-            "probe_blocks": BREAKER_PROBE_BLOCKS,
+            "probe_blocks": detector.span_probe + detector.anchor_size,
+            "probe_block_tokens": detector.anchor_size,
             "probe_segments": BREAKER_PROBE_SEGMENTS,
             "index_capacity": BREAKER_INDEX_CAPACITY,
         },
@@ -996,7 +993,7 @@ def diagnose_records(
         if req_digests:
             # Record every tail boundary at full request end for future follow-up turns
             chain_depth_by_block[req_digests[-1]] = (depth, ts)
-            if len(req_digests) >= min_cont_blocks:
+            if len(req_digests) >= max(2, min_cont_blocks):
                 # Also index second-to-last block since final block often ends with a new user query
                 chain_depth_by_block[req_digests[-2]] = (depth, ts)
 

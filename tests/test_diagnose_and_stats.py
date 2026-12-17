@@ -209,6 +209,19 @@ class TestPrefixBreakerDetection(unittest.TestCase):
         for previous, current in zip(segments, segments[1:]):
             self.assertEqual(previous.end, current.start)
 
+    def test_tools_precede_completion_prompt(self) -> None:
+        tools = [{"name": "lookup"}]
+        for prompt in ("hello", ["hello", "ignored"]):
+            with self.subTest(prompt=prompt):
+                body = {"tools": tools, "prompt": prompt}
+                expected = '<|tools|>[{"name":"lookup"}]hello'
+                self.assertEqual(diagnose._render_request_text(body), (expected, 1))
+                tokens, turns, _, segments = diagnose._extract_prompt(body)
+                self.assertEqual(tokens, diagnose.pseudo_tokenize(expected))
+                self.assertEqual(turns, 1)
+                self.assertEqual([seg.label for seg in segments], ["tools", "prompt"])
+                self.assertEqual(segments[0].end, segments[1].start)
+
     def test_case_flip_recovers_clean_chain_reuse(self) -> None:
         clean = diagnose.diagnose_records(_jsonl(_coding_session_rows()))
         control = diagnose.diagnose_records(_jsonl(_coding_session_rows(_CASING_VARIANTS)))
@@ -239,6 +252,79 @@ class TestPrefixBreakerDetection(unittest.TestCase):
         self.assertEqual(top["kind"], "casing")
         self.assertIn("casing", top["hint"])
 
+    def test_moved_span_excludes_changed_tokens_and_cached_blocks(self) -> None:
+        head = list(range(17))
+        tail = list(range(1000, 1078))
+        rows = [{"prompt_token_ids": head + span + tail} for span in ([80] * 16, [90] * 17)]
+        event = diagnose.diagnose_records(_jsonl(rows))["prefix_breakers"]["top"][0]
+        self.assertEqual(event["token_offset"], 17)
+        self.assertEqual(event["reconnected_tail_tokens"], 78)
+        self.assertEqual(event["actual_cached_tokens"], 16)
+        # 17 + 78 = 95 shared tokens, one short of the sixth block.
+        self.assertEqual(event["potential_cached_tokens"], 80)
+        self.assertEqual(event["recoverable_tokens"], 64)
+
+    def test_shared_footer_does_not_bridge_unrelated_system_prompts(self) -> None:
+        rows = [
+            {"messages": [
+                {"role": "system", "content": word * 6000},
+                {"role": "user", "content": "end " * 200},
+            ]}
+            for word in ("one ", "two ", "three ", "four ", "five ")
+        ]
+        breakers = diagnose.diagnose_records(_jsonl(rows))["prefix_breakers"]
+        self.assertEqual(breakers["requests_with_recoverable_breaks"], 0)
+        self.assertEqual(breakers["recoverable_tokens"], 0)
+
+    def test_shifted_tail_found_without_a_shared_block_or_segment(self) -> None:
+        tail = list(range(1000, 1100))
+        for spans in (([80], [90, 91]), ([90, 91], [80]), ([], [80]), ([80], [])):
+            with self.subTest(spans=spans):
+                rows = [
+                    {"prompt_token_ids": span + tail + [i + 1]}
+                    for i, span in enumerate(spans)
+                ]
+                event = diagnose.diagnose_records(_jsonl(rows))["prefix_breakers"]["top"][0]
+                self.assertEqual(event["token_offset"], 0)
+                self.assertEqual(event["resync_token_offset"], len(spans[1]))
+                self.assertEqual(event["candidate_volatile_span_tokens"], len(spans[0]))
+                self.assertEqual(event["reconnected_tail_tokens"], len(tail))
+                self.assertEqual(event["recoverable_tokens"], 96)
+                # With one complete 64-token block there is no penultimate block to index.
+                single = diagnose.diagnose_records(_jsonl(rows), block_size=64)
+                self.assertEqual(single["prefix_breakers"]["recoverable_tokens"], 64)
+
+    def test_full_uuid_and_timestamp_changes_reconnect_in_same_message(self) -> None:
+        cases = [
+            (
+                "volatile_id", "<uuid>",
+                "550e8400-e29b-41d4-a716-446655440010", "d3c2aacf-0021-4b11-9ec2-fb1dce8a696b",
+            ),
+            (
+                "volatile_timestamp", "<timestamp>",
+                "2026-12-15T10:00:00.222Z", "2025-11-16T01:27:52.187Z",
+            ),
+        ]
+        for kind, mask, before, after in cases:
+            with self.subTest(kind=kind):
+                rows = [
+                    {"messages": [{"role": "system", "content": f"{value}. {_STATIC_RUNBOOK}"}]}
+                    for value in (before, after)
+                ]
+                lines = _jsonl(rows)
+                event = diagnose.diagnose_records(lines)["prefix_breakers"]["top"][0]
+                self.assertEqual(event["kind"], kind)
+                self.assertEqual(event["segment"], "system[0]")
+                self.assertGreater(event["volatile_span_tokens"], 8)
+                self.assertGreater(event["candidate_volatile_span_tokens"], 8)
+                self.assertGreaterEqual(
+                    event["reconnected_tail_tokens"], len(diagnose.pseudo_tokenize(_STATIC_RUNBOOK))
+                )
+                self.assertEqual(event["change"]["before"], mask)
+                self.assertEqual(event["change"]["after"], mask)
+                limited = diagnose.diagnose_records(lines, breaker_span_probe=8)["prefix_breakers"]
+                self.assertEqual(limited["requests_with_recoverable_breaks"], 0)
+
     def test_dynamic_timestamp_in_system_is_reported(self) -> None:
         rows = []
         for index in range(6):
@@ -264,7 +350,9 @@ class TestPrefixBreakerDetection(unittest.TestCase):
         top = breakers["top"][0]
         self.assertLess(top["token_offset"], 32)
         self.assertIn("timestamp", top["hint"])
-        self.assertNotEqual(top["change"]["before"], top["change"]["after"])
+        self.assertEqual(top["change"]["before"], "<timestamp>")
+        self.assertEqual(top["change"]["after"], "<timestamp>")
+        self.assertNotIn("2026", top["change"]["context"])
 
     def test_uuid_identifier_is_reported(self) -> None:
         rows = []
@@ -283,6 +371,9 @@ class TestPrefixBreakerDetection(unittest.TestCase):
         self.assertEqual(breakers["by_kind"], {"volatile_id": 4})
         self.assertEqual(breakers["by_segment"], {"system[0]": 4})
         self.assertIn("identifier", breakers["top"][0]["hint"])
+        # Pseudo-tokenization can join the label and UUID into one opaque value.
+        for field in ("before", "after", "context"):
+            self.assertIn(breakers["top"][0]["change"][field], ("<uuid>", "<opaque>"))
 
     def test_reordered_tools_block_is_reported(self) -> None:
         first = {"type": "function", "function": {"name": "lookup", "description": "Look up a record"}}
@@ -313,6 +404,20 @@ class TestPrefixBreakerDetection(unittest.TestCase):
         self.assertEqual(breakers["recoverable_tokens"], 0)
         self.assertIsNone(breakers["advice"])
         self.assertGreater(report["prefix_cache"]["hit_rate"], 0.55)
+
+    def test_long_tools_jump_requires_the_same_schemas(self) -> None:
+        first = {"name": "one", "description": "read " * 100}
+        second = {"name": "two", "description": "write " * 100}
+        base = {"tools": [first, second], "prompt": "tail " * 200}
+        reordered = {"tools": [second, first], "prompt": base["prompt"]}
+        unrelated = {"tools": [second, second], "prompt": base["prompt"]}
+        event = diagnose.diagnose_records(_jsonl([base, reordered]))["prefix_breakers"]["top"][0]
+        self.assertEqual(event["kind"], "tools_block")
+        self.assertGreater(event["volatile_span_tokens"], diagnose.DEFAULT_BREAKER_SPAN_PROBE)
+        self.assertEqual(event["reconnected_tail_tokens"], 200)
+        self.assertEqual(event["potential_cached_tokens"], (event["token_offset"] + 200) // 16 * 16)
+        breakers = diagnose.diagnose_records(_jsonl([base, unrelated]))["prefix_breakers"]
+        self.assertEqual(breakers["requests_with_recoverable_breaks"], 0)
 
     def test_interleaved_sessions_do_not_false_positive(self) -> None:
         rng = random.Random(7)
@@ -411,6 +516,28 @@ class TestPrefixBreakerDetection(unittest.TestCase):
         )
         self.assertLessEqual(len(long_span), diagnose._BREAKER_SNIPPET_LIMIT)
         self.assertTrue(long_span.endswith("…"))
+
+    def test_redact_embedded_values_before_truncating(self) -> None:
+        for value, mask in (
+            ("550e8400-e29b-41d4-a716-446655440010", "<uuid>"),
+            ("2026-12-15T10:00:00.222Z", "<timestamp>"),
+            ("sk-abcdefghijklmnopqrstuvwxyz0123456789abcdef", "<opaque>"),
+            ("1234567890abcdef0123456789abcdef", "<hex>"),
+            ("1234567890", "<num>"),
+        ):
+            with self.subTest(mask=mask):
+                tokens = diagnose.pseudo_tokenize(f"label=({value}),end")
+                masked = diagnose._redact(tokens).replace(" ", "")
+                self.assertEqual(masked, f"label=({mask}),end")
+
+    def test_secret_split_across_change_and_context_is_masked(self) -> None:
+        values = ("abcdefghijklmnopqrstuvwxyz", "zyxwvutsrqponmlkjihgfedcba")
+        rows = [{"prompt": f"key=(sk-{value}0123456789abcdef). {_STATIC_RUNBOOK}"} for value in values]
+        event = diagnose.diagnose_records(_jsonl(rows))["prefix_breakers"]["top"][0]
+        self.assertEqual(event["change"]["before"], "<opaque>")
+        self.assertEqual(event["change"]["after"], "<opaque>")
+        for fragment in (*values, "sk-", "0123456789abcdef"):
+            self.assertNotIn(fragment, json.dumps(event))
 
     def test_detector_state_stays_bounded(self) -> None:
         detector = diagnose._PrefixBreakerDetector(
