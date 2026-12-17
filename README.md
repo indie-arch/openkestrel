@@ -90,6 +90,7 @@ Before changing serving flags, `kestrel diagnose <capture.jsonl>` profiles any O
 - **Prompt & output distributions:** `min`, `p50`, `p90`, `p95`, `max`, `mean`, `>=16k` / `>=32k` long-context shares, and prefill-to-decode ratio.
 - **Block-chained LRU Automatic Prefix Caching (APC) simulation:** models paged KV prefix reuse (`--block-size 16`, `--cache-tokens 262144`) and reports overall & warm-turn hit rates, cache evictions, and multi-turn continuation chain depth.
 - **Workload regime classification:** categorizes traffic as `short_context`, `sticky_multiturn_cached`, `decode_heavy_long_context`, or `dynamic_long_context`, with concrete engine recommendations (e.g., when stock prefix caching already wins vs. when decode tuning or prefill acceleration matters).
+- **Near-miss prefix-breaker root cause:** when reuse collapses, `diagnose` names the culprit instead of only reporting `0%` — the exact divergence point (`tools`, `system[0]`, `user[2]`, plus role/index and token offset — 0-based `token_offset`, 1-based `token_index`), a short redacted snippet of what changed, the volatile span length in both requests, and how many prompt tokens *would* have been cached if that span were stabilized or moved after the static prefix. Emitted in the CLI summary and in `--json` (`prefix_breakers`), classified per kind (`casing`, `volatile_timestamp`, `volatile_id`, `volatile_number`, `tools_block`) with a concrete fix hint. Detection is bounded-memory and linear in trace size: candidates come from content probes, and a request only counts when a later part of its prompt re-converges onto the earlier prompt's tail (default 64 tokens), so interleaved unrelated sessions are never flagged and the simulated hit rates are never altered.
 
 ```bash
 kestrel diagnose traffic.jsonl --block-size 16 --cache-tokens 262144
@@ -167,7 +168,7 @@ kestrel optimize --model meta-llama/Llama-3.1-8B-Instruct --export-recipe vllm:f
 
 | Command | Purpose |
 | --- | --- |
-| `kestrel diagnose <capture.jsonl>` | Offline traffic & block-chained LRU prefix-cache profiler with workload regime verdict |
+| `kestrel diagnose <capture.jsonl>` | Offline traffic & block-chained LRU prefix-cache profiler with workload regime verdict and near-miss prefix-breaker root cause |
 | `kestrel asap [model]` | Detect stack, benchmark settings, certify accuracy, write HTML certificates |
 | `kestrel optimize --model <id>` | Generate serving plans and export recipes (`vllm`, `sglang`, `ollama`, `trtllm`, `llamacpp`, `basalt`) |
 | `kestrel certify` | Sequential swap-control harm thresholds, Wilson 95% CIs, exact McNemar p-values, and floor-effect guard |
