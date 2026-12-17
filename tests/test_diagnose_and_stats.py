@@ -325,6 +325,31 @@ class TestPrefixBreakerDetection(unittest.TestCase):
                 limited = diagnose.diagnose_records(lines, breaker_span_probe=8)["prefix_breakers"]
                 self.assertEqual(limited["requests_with_recoverable_breaks"], 0)
 
+    def test_inserting_or_removing_a_uuid_or_timestamp_preserves_its_kind(self) -> None:
+        uid = "550e8400-e29b-41d4-a716-446655440010"
+        stamp = "2026-12-15T10:03:55.222Z"
+        for value, kind, mask in (
+            (uid, "volatile_id", "<uuid>"),
+            (stamp, "volatile_timestamp", "<timestamp>"),
+        ):
+            for before, after in ((value, ""), ("", value)):
+                with self.subTest(kind=kind, removed=bool(before)):
+                    rows = [{"prompt": f"Trace=({v}). {_STATIC_RUNBOOK}"} for v in (before, after)]
+                    report = diagnose.diagnose_records(_jsonl(rows))["prefix_breakers"]
+                    self.assertEqual(report["by_kind"], {kind: 1})
+                    change = report["top"][0]["change"]
+                    self.assertEqual(change["before"], mask if before else "")
+                    self.assertEqual(change["after"], mask if after else "")
+
+    def test_nearby_unchanged_uuid_does_not_hide_timestamp_change(self) -> None:
+        uid = "550e8400-e29b-41d4-a716-446655440010"
+        rows = [
+            {"prompt": f"Trace={uid}, at 2026-12-15T10:03:{sec}Z. {_STATIC_RUNBOOK}"}
+            for sec in ("12", "35")
+        ]
+        breakers = diagnose.diagnose_records(_jsonl(rows))["prefix_breakers"]
+        self.assertEqual(breakers["by_kind"], {"volatile_timestamp": 1})
+
     def test_dynamic_timestamp_in_system_is_reported(self) -> None:
         rows = []
         for index in range(6):
@@ -532,12 +557,38 @@ class TestPrefixBreakerDetection(unittest.TestCase):
 
     def test_secret_split_across_change_and_context_is_masked(self) -> None:
         values = ("abcdefghijklmnopqrstuvwxyz", "zyxwvutsrqponmlkjihgfedcba")
-        rows = [{"prompt": f"key=(sk-{value}0123456789abcdef). {_STATIC_RUNBOOK}"} for value in values]
-        event = diagnose.diagnose_records(_jsonl(rows))["prefix_breakers"]["top"][0]
-        self.assertEqual(event["change"]["before"], "<opaque>")
-        self.assertEqual(event["change"]["after"], "<opaque>")
-        for fragment in (*values, "sk-", "0123456789abcdef"):
-            self.assertNotIn(fragment, json.dumps(event))
+        for suffix in ("0123456789abcdef", "0123456789", ""):
+            with self.subTest(suffix=suffix):
+                rows = [{"prompt": f"key=(sk-{v}{suffix}). {_STATIC_RUNBOOK}"} for v in values]
+                report = diagnose.diagnose_records(_jsonl(rows))
+                event = report["prefix_breakers"]["top"][0]
+                self.assertEqual(event["change"]["before"], "<opaque>")
+                self.assertEqual(event["change"]["after"], "<opaque>")
+                for fragment in ("abcd", "zyxw", "sk-", "0123456789"):
+                    self.assertNotIn(fragment, json.dumps(report["prefix_breakers"]))
+                    self.assertNotIn(fragment, "\n".join(cli._diagnose_breaker_lines(report)))
+
+    def test_short_keys_and_labelled_credentials_are_masked(self) -> None:
+        for text in (
+            "value=(sk-ShortKey9),end",
+            "here sk-ShortKey9",
+            "api_key=ShortKey9",
+            "SERVICE_API_KEY=(ShortKey9)",
+            '{"apiKey":"ShortKey9"}',
+            "X-API-Key: ShortKey9",
+            "Authorization: Bearer ShortKey9",
+            "Authorization: Bearer 9ShortKey9",
+            "token=Bearer ShortKey9",
+        ):
+            with self.subTest(text=text):
+                rendered = diagnose._redact(diagnose.pseudo_tokenize(text))
+                self.assertIn("<opaque>", rendered)
+                self.assertNotIn("ShortKey9", rendered)
+        self.assertEqual(diagnose._redact(diagnose.pseudo_tokenize("task-list")), "task-list")
+        # The key alone consumes 39 tokens. The label still needs to be visible
+        # to the matcher when only the final token is included in the snippet.
+        tokens = diagnose.pseudo_tokenize("api_key=" + "z1" * 19 + "Q")
+        self.assertEqual(diagnose._redact(tokens, len(tokens) - 1), "<opaque>")
 
     def test_detector_state_stays_bounded(self) -> None:
         detector = diagnose._PrefixBreakerDetector(

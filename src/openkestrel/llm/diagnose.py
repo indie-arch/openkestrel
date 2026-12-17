@@ -35,7 +35,7 @@ BREAKER_INDEX_CAPACITY = 8_192
 BREAKER_MAX_CANDIDATES = 3
 _BREAKER_SNIPPET_LIMIT = 48
 _BREAKER_CONTEXT_TOKENS = 4
-_BREAKER_CONTEXT_WINDOW = 40
+_BREAKER_CONTEXT_WINDOW = 64  # Include the label even for a key split into many short tokens.
 
 _TOKEN_RE = re.compile(r"[A-Za-z]+|\d+|[^\sA-Za-z\d]|\n+")
 
@@ -353,14 +353,23 @@ def _common_prefix(
 
 
 _UUID_SPAN_RE = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
-_DATE_SPAN_RE = re.compile(r"\d{4}-\d{2}-\d{2}|\d{1,2}:\d{2}")
+_TIMESTAMP = r"\d{4}-\d{2}-\d{2}(?:[T ]?\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)?"
+_DATE_SPAN_RE = re.compile(_TIMESTAMP + r"|\d{1,2}:\d{2}(?::\d{2})?")
 _DIGIT_SPAN_RE = re.compile(r"\d{2,}")
 _HEX_SPAN_RE = re.compile(r"[0-9a-fA-F]{12,}")
 
+_KEY_LABEL = (
+    r"(?:api[-_ ]?key|secret(?:[-_ ]?key)?|(?:access[-_ ]?)?token|\bkey)"
+    r"""["']?\s*[:=]\s*[(\["']?"""
+)
+_KEY_VALUE = r"[A-Za-z0-9_~+/=-]+(?:\.[A-Za-z0-9_~+/=-]+)*"
 _REDACT_RE = re.compile(
     rf"(?P<uuid>{_UUID_SPAN_RE.pattern})"
-    r"|(?P<timestamp>\d{4}-\d{2}-\d{2}(?:[T ]?\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)?)"
-    r"|(?P<opaque>[A-Za-z0-9_-]{40,})"
+    rf"|(?P<timestamp>{_TIMESTAMP})"
+    # A key prefix or credential label is enough evidence even for short values.
+    rf"|(?i:{_KEY_LABEL}(?:bearer\s*)?|bearer\s*)"
+    rf"(?P<credential>{_KEY_VALUE})"
+    rf"|(?P<opaque>(?i:\bsk[-_]){_KEY_VALUE}|[A-Za-z0-9_-]{{40,}})"
     r"|(?P<hex>0x[0-9a-fA-F]{6,}|[0-9a-fA-F]{16,})"
     r"|(?P<num>\d{8,})"
 )
@@ -383,10 +392,13 @@ def _redact(tokens: Sequence[Any], start: int = 0, end: int | None = None) -> st
         return ""
     base = max(0, start - _BREAKER_CONTEXT_WINDOW)
     pieces = [str(tok) for tok in tokens[base : end + _BREAKER_CONTEXT_WINDOW]]
-    # Only four-letter chunks can continue a pseudo-tokenized word. Preserve
-    # known word breaks so ordinary prose doesn't become a long opaque key.
+    # A single word splits into four-letter chunks only above six letters.
+    # Keep known breaks, including a four-letter word followed by "sk-".
     for i, piece in enumerate(pieces[:-1]):
-        if piece.isalpha() and len(piece) != 4 and pieces[i + 1].isalpha():
+        if not (piece.isalpha() and pieces[i + 1].isalpha()):
+            continue
+        continuation = i > 0 and pieces[i - 1].isalpha() and len(pieces[i - 1]) == 4
+        if len(piece) != 4 or (not continuation and len(pieces[i + 1]) <= 2):
             pieces[i] += " "
     text = "".join(pieces)
     left = sum(map(len, pieces[: start - base]))
@@ -395,10 +407,15 @@ def _redact(tokens: Sequence[Any], start: int = 0, end: int | None = None) -> st
     for match in _REDACT_RE.finditer(text):
         if match.end() <= left:
             continue
-        if match.start() >= right:
+        # Leave a credential's label visible when it falls inside the snippet.
+        if match.lastgroup == "credential":
+            value_start, kind = match.start("credential"), "opaque"
+        else:
+            value_start = match.start()
+            kind = "num" if match[0].isdigit() else match.lastgroup
+        if value_start >= right:
             break
-        parts.append(text[left : match.start()])
-        kind = "num" if match[0].isdigit() else match.lastgroup
+        parts.append(text[left:value_start])
         parts.append(f" <{kind}> ")
         left = match.end()
     parts.append(text[left:right])
@@ -412,17 +429,24 @@ def _classify_span(
     segment_label: str,
     before_text: str,
     after_text: str,
-    context_text: str,
+    prefix: str,
+    suffix: str,
 ) -> str:
     if segment_label == "tools":
         return "tools_block"
     if before_text and after_text and before_text != after_text:
         if before_text.lower() == after_text.lower():
             return "casing"
-    if _UUID_SPAN_RE.search(context_text):
-        return "volatile_id"
-    if _DATE_SPAN_RE.search(context_text):
-        return "volatile_timestamp"
+    # Reconstruct each side independently. A deletion has no value on the new
+    # side, and a nearby unchanged ID or timestamp must not determine the kind.
+    for value in (after_text, before_text):
+        if not value:
+            continue
+        text = prefix + value + suffix
+        start, end = len(prefix), len(prefix) + len(value)
+        for pattern, kind in ((_UUID_SPAN_RE, "volatile_id"), (_DATE_SPAN_RE, "volatile_timestamp")):
+            if any(m.start() < end and m.end() > start for m in pattern.finditer(text)):
+                return kind
     span_text = before_text + after_text
     if _DIGIT_SPAN_RE.search(span_text):
         return "volatile_number"
@@ -638,13 +662,9 @@ class _PrefixBreakerDetector:
         span_cand = rb - p0
         before_text = "".join(str(tok) for tok in cand_tokens[p0:rb])
         after_text = "".join(str(tok) for tok in tokens[p0:ra])
-        context_text = "".join(
-            str(tok)
-            for tok in tokens[
-                max(0, p0 - _BREAKER_CONTEXT_WINDOW) : max(ra, rb) + _BREAKER_CONTEXT_WINDOW
-            ]
-        )
-        kind = _classify_span(div_seg.label, before_text, after_text, context_text)
+        prefix = "".join(map(str, tokens[max(0, p0 - _BREAKER_CONTEXT_WINDOW) : p0]))
+        suffix = "".join(map(str, tokens[ra : ra + min(tail, _BREAKER_CONTEXT_WINDOW)]))
+        kind = _classify_span(div_seg.label, before_text, after_text, prefix, suffix)
         # Moving the changed span leaves only the common prefix and tail.
         # Case normalization also makes the changed tokens themselves identical.
         shared = p0 + tail
